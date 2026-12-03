@@ -172,6 +172,9 @@ output { font-family: var(--num); font-size: 13px; min-width: 78px; text-align: 
 #hud.in #prog { animation: progIn 0.9s cubic-bezier(0.2, 0.7, 0.2, 1) 1.2s both; }
 @keyframes hudIn { from { opacity: 0; transform: translateY(-16px); } }
 @keyframes progIn { from { opacity: 0; transform: scaleX(0); } }
+#hud.gone .hud-top, #hud.gone #prog { opacity: 0; transition: opacity 0.6s; }
+.rank.boom { font-family: var(--txt); font-size: clamp(56px, 15vw, 84px); letter-spacing: 0.02em; }
+.stats dd small { display: block; margin-top: 2px; font-family: var(--txt); font-weight: 400; font-size: 12px; color: var(--dim); }
 #count { position: fixed; inset: 0; z-index: 6; display: grid; place-items: center; font-family: var(--num); font-weight: 700; font-size: clamp(64px, 18vw, 120px); text-shadow: 0 0 10px #fff, 0 0 40px rgba(255, 255, 255, 0.6); pointer-events: none; }
 @media (prefers-reduced-motion: reduce) {
   #lobby.leaving .info, #lobby.entering .info { animation-name: fadeOut; animation-duration: 0.3s; }
@@ -318,6 +321,9 @@ const THEME_OF = { lullaby: 'night', 'first-light': 'dawn', 'dawn-walk': 'hills'
   'sand-drum': 'desert', 'wave-waltz': 'waves', 'turning-night': 'jazz', 'running-carriage': 'road', 'star-orbit': 'orbit', fireworks: 'fireworks' };
 const WIN = { p: 0.045, g: 0.09, ok: 0.135 };
 const WEIGHT = { PERFECT: 1, GREAT: 0.7, GOOD: 0.4 };
+// Hidden pressure gauge. Every MISS and every GOOD (빠름 or 느림) is logged and adds to it; when it is full the stage blows up.
+// It is never drawn or shown anywhere: the player only finds out when it bursts. Capacity grows a little with the song's length.
+const GAUGE = { MISS: 2, GOOD: 1, base: 12, perNote: 0.08 };
 const ORIGIN = [0, 0];
 
 /* ---------- polygons: each side is measured in beats, and the polygon is inscribed in a circle ---------- */
@@ -626,7 +632,7 @@ function renderScene(ch, t, area, fx) {
 
   drawFx(fx, t, X, Y, vr);
   c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
-  return { cx: area.x + area.w / 2, cy: area.y + area.h / 2 };
+  return { cx: area.x + area.w / 2, cy: area.y + area.h / 2, ox, oy, sc, lx, ly, vr, lw };
 }
 
 /* ---------- backgrounds: every song has its own living scene, and its colours move on with each new polygon ---------- */
@@ -1081,8 +1087,8 @@ function audio() {
 const hum = () => (Math.random() - 0.5) * 0.01;
 function send(node, amt) { const w = AC.createGain(); w.gain.value = amt; node.connect(w); w.connect(G.wet); }
 function note(inst, m, t, vel = 1, dur = 0, o = {}) {
-  const I = INST[inst];
-  if (!I || !G || !G.bus) return;
+  const I = INST[inst], out = o.dest || (G && G.bus);
+  if (!I || !out) return;
   let r = I.roots[0];
   for (const x of I.roots) if (Math.abs(x - m) < Math.abs(r - m)) r = x;
   const s = AC.createBufferSource(), g = AC.createGain(), rate = 2 ** ((m - r) / 12);
@@ -1095,9 +1101,9 @@ function note(inst, m, t, vel = 1, dur = 0, o = {}) {
     g.gain.setValueAtTime(lvl, e); g.gain.exponentialRampToValueAtTime(0.0001, e + rel);
     end = Math.min(end, e + rel + 0.02);
   }
-  s.connect(g); g.connect(G.bus);
+  s.connect(g); g.connect(out);
   const wet = o.wet ?? WET[inst];
-  if (wet) send(g, wet);
+  if (wet && !o.dest) send(g, wet);
   s.start(Math.max(t, 0), I.off[r]); s.stop(end + 0.05);
 }
 function hit(name, t, vel = 1, dest) {
@@ -1274,6 +1280,16 @@ function stopMusic() {
     G.bus = null;
   }
 }
+function boomSound() {                                  // the blast, played on real drums, a low piano cluster, bass and cello
+  if (!AC || AC.state !== 'running') return;
+  const t = AC.currentTime + 0.02, d = AC.createGain(), w = AC.createGain();
+  d.gain.value = 0.95; d.connect(master); w.gain.value = 0.4; d.connect(w); w.connect(conv);
+  hit('kick', t, 1.3, d); hit('tomL', t, 1.2, d); hit('crash', t, 1.2, d); hit('snare', t + 0.005, 0.9, d);
+  hit('tomH', t + 0.07, 0.6, d); hit('kick', t + 0.14, 0.7, d); hit('tomL', t + 0.15, 0.8, d); hit('crash', t + 0.03, 0.8, d);
+  [33, 34, 36, 39, 40, 45].forEach((m, i) => note('piano', m, t + i * 0.004, 1.3, 2.6, { dest: d, rel: 1.2 }));
+  note('bass', 28, t, 1.1, 2.2, { dest: d, rel: 1 });
+  note('cello', 33, t, 0.9, 2, { dest: d, att: 0.02, rel: 1 });
+}
 function clack() { if (AC && cfg.hs && AC.state === 'running') hit('snap', AC.currentTime, 0.35, sfx); }
 
 /* ---------- game state ---------- */
@@ -1319,7 +1335,8 @@ function startSong(i) {
   pendingSong = -1;
   song.ch.notes.forEach(n => { n.res = null; });
   G = { i, song, ch: song.ch, ni: 0, pn: 0, nb: 0, ci: 0, fin: false, combo: 0, max: 0, sum: 0, judged: 0,
-    cnt: { PERFECT: 0, GREAT: 0, GOOD: 0, MISS: 0 }, dts: [], fx: newFx(), clk: null, endFx: false, comboT: -9, pt: -INTRO, bgFrom, from };
+    cnt: { PERFECT: 0, GREAT: 0, GOOD: 0, MISS: 0 }, dts: [], fx: newFx(), clk: null, endFx: false, comboT: -9, pt: -INTRO, bgFrom, from,
+    gauge: 0, cap: GAUGE.base + song.ch.notes.length * GAUGE.perNote, log: [], fast: 0, slow: 0, boom: null, view: null };
   // keep the scene's beat-synced motion (moons, fireworks) continuous across the cut, on whole beats
   G.bOff = 2 * Math.round((bgT + INTRO) / song.ch.spb / 2);
   G.start = (A ? A.currentTime : performance.now() / 1000) + INTRO;
@@ -1328,7 +1345,7 @@ function startSong(i) {
   state = 'play';
   if (fromLobby) leaveLobby(); else lobbyEl.hidden = true;
   $('result').hidden = $('pause').hidden = $('count').hidden = $('settings').hidden = true;
-  hudEl.hidden = false; hudEl.classList.remove('in'); void hudEl.offsetWidth; hudEl.classList.add('in');
+  hudEl.hidden = false; hudEl.classList.remove('in', 'gone'); void hudEl.offsetWidth; hudEl.classList.add('in');
   $('hSong').textContent = `${song.name} · ${DIFF[song.diff]}`;
   $('progBar').style.transform = 'scaleX(0)';
   updHud();
@@ -1362,6 +1379,37 @@ function judge(n, dt, now) {
   burst(G.fx, n.x, n.y, now, kind);
   G.fx.texts.push({ x: n.x, y: n.y, t: now, str: kind, sub: kind === 'PERFECT' ? '' : dt < 0 ? '빠름' : '느림', a: kind === 'GOOD' ? 0.7 : 1, glow: kind !== 'GOOD' });
   clack(); updHud();
+  if (kind === 'GOOD') strain(n, 'GOOD', dt < 0 ? '빠름' : '느림', now);
+}
+// log a MISS or GOOD and fill the hidden gauge; nothing on screen changes until it bursts
+function strain(n, kind, side, t) {
+  G.log.push({ b: n.b, kind, side });
+  if (side === '빠름') G.fast++; else if (side === '느림') G.slow++;
+  G.gauge += GAUGE[kind];
+  if (G.gauge >= G.cap && !G.boom) explode(t);
+}
+function explode(t) {
+  G.pt = t; state = 'boom';
+  stopMusic(); boomSound();
+  hudEl.classList.remove('in'); hudEl.classList.add('gone');
+  const v = G.view, ch = G.ch, shards = [], sparks = [];
+  if (v) {
+    const s = ch.segs[segIndex(ch, Math.max(0, t / ch.spb))], X = x => v.ox + x * v.sc, Y = y => v.oy + y * v.sc;
+    const fly = (mx, my, hx, hy, k) => {
+      const dx = mx - v.lx, dy = my - v.ly, d = Math.hypot(dx, dy) || 1, sp = (260 + Math.random() * 420) * k;
+      shards.push({ mx, my, hx, hy, vx: dx / d * sp + (Math.random() - 0.5) * 160, vy: dy / d * sp + (Math.random() - 0.5) * 160 - 140, vr: (Math.random() - 0.5) * 14, ring: !hx && !hy });
+    };
+    for (let m = 0; m < s.n; m++) {                       // the whole polygon breaks: every edge in three pieces, every vertex flies off
+      const A = s.v[m], C = s.v[(m + 1) % s.n];
+      for (let i = 0; i < 3; i++) {
+        const x1 = X(A[0] + (C[0] - A[0]) * i / 3), y1 = Y(A[1] + (C[1] - A[1]) * i / 3), x2 = X(A[0] + (C[0] - A[0]) * (i + 1) / 3), y2 = Y(A[1] + (C[1] - A[1]) * (i + 1) / 3);
+        fly((x1 + x2) / 2, (y1 + y2) / 2, (x2 - x1) / 2, (y2 - y1) / 2, 1);
+      }
+      fly(X(A[0]), Y(A[1]), 0, 0, 0.8);
+    }
+  }
+  for (let i = 0; i < 70; i++) sparks.push({ a: Math.random() * TAU, v: 120 + Math.random() * 620, l: 0.6 + Math.random() * 0.9 });
+  G.boom = { at: performance.now(), t, shards, sparks };
 }
 function update(t) {
   const ch = G.ch, N = ch.notes, ta = t - cfg.offset / 1000;
@@ -1372,6 +1420,8 @@ function update(t) {
     n.res = 'MISS'; G.cnt.MISS++; G.judged++; G.combo = 0; G.ni++;
     G.fx.texts.push({ x: n.x, y: n.y, t, str: 'MISS', sub: '', a: 0.4, glow: false });
     updHud();
+    strain(n, 'MISS', '', t);
+    if (state !== 'play') return;
   }
   if (!G.endFx && t >= ch.end * ch.spb) {
     G.endFx = true;
@@ -1418,20 +1468,22 @@ function toLobby() {
   lobbyEl.classList.remove('entering'); void lobbyEl.offsetWidth; lobbyEl.classList.add('entering');
 }
 function finish() {
+  const boom = !!G.boom, ch = G.ch;
   state = 'result'; stopMusic(); $('hud').hidden = true;
-  const N = G.ch.notes.length, acc = G.sum / N * 100, score = Math.round(1e6 * G.sum / N);
-  const rank = acc >= 95 ? 'S' : acc >= 90 ? 'A' : acc >= 80 ? 'B' : acc >= 70 ? 'C' : 'D';
-  const prev = best[G.song.id], isNew = !prev || score > prev.score;
+  const N = ch.notes.length, acc = G.sum / N * 100, score = Math.round(1e6 * G.sum / N);
+  const rank = boom ? '폭파' : acc >= 95 ? 'S' : acc >= 90 ? 'A' : acc >= 80 ? 'B' : acc >= 70 ? 'C' : 'D';
+  const prev = best[G.song.id], isNew = !boom && (!prev || score > prev.score);
   if (isNew) { best[G.song.id] = { score, rank }; store.set('best', best); }
   $('rSong').textContent = `${G.song.name} · ${DIFF[G.song.diff]} · ${G.song.bpm} BPM`;
-  $('rRank').textContent = rank;
+  $('rRank').textContent = rank; $('rRank').classList.toggle('boom', boom);
   $('rScore').textContent = score.toLocaleString('ko-KR');
   const flag = G.cnt.PERFECT === N ? 'ALL PERFECT' : G.cnt.MISS === 0 ? 'FULL COMBO' : '';
-  const fl = [flag, isNew && prev ? '새 최고 기록' : ''].filter(Boolean).join(' · ');
+  const at = boom ? Math.round(clamp((G.boom.t - ch.lead * ch.spb) / ((ch.end - ch.lead) * ch.spb), 0, 1) * 100) : 0;
+  const fl = boom ? `곡의 ${at}% 지점에서 폭파했어요` : [flag, isNew && prev ? '새 최고 기록' : ''].filter(Boolean).join(' · ');
   $('rFlag').textContent = fl; $('rFlag').hidden = !fl;
   $('rAcc').textContent = acc.toFixed(2) + '%';
   $('rMax').textContent = G.max;
-  $('rP').textContent = G.cnt.PERFECT; $('rG').textContent = G.cnt.GREAT; $('rO').textContent = G.cnt.GOOD; $('rM').textContent = G.cnt.MISS;
+  $('rP').textContent = G.cnt.PERFECT; $('rG').textContent = G.cnt.GREAT; $('rO').innerHTML = `${G.cnt.GOOD}<small>빠름 ${G.fast} · 느림 ${G.slow}</small>`; $('rM').textContent = G.cnt.MISS;
   const ap = $('rApply');
   ap.hidden = true; ap.disabled = false; ap.textContent = '오프셋에 반영';
   if (G.dts.length >= 8) {
@@ -1615,7 +1667,7 @@ function renderGame(t) {
     GA = ease(clamp((p - 0.4) / 0.6, 0, 1));
   }
   const info = renderScene(ch, t, ar, G.fx);
-  GA = 1;
+  G.view = info; GA = 1;
   overlayText(t, info);
 }
 function overlayText(t, info) {
@@ -1644,6 +1696,42 @@ function overlayText(t, info) {
   }
   c.shadowBlur = 0; c.globalAlpha = 1;
 }
+const BOOM_SKY = [[34, 6, 10], [92, 18, 16]];
+function renderBoom(now) {
+  const e = (now - G.boom.at) / 1000, S = G.song, ch = G.ch, v = G.view || { cx: W / 2, cy: H / 2, lx: W / 2, ly: H / 2, lw: 2 };
+  const shake = 18 * Math.exp(-e * 4.5), dark = ease(clamp(e / 0.8, 0, 1));
+  c.save(); c.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  drawBg(S.theme, mixC(gameCol(G.pt), BOOM_SKY, 0.65 * dark), { t: bgT, B: G.pt / ch.spb + G.bOff, spb: ch.spb, zoom: 1 + 0.05 * Math.exp(-e * 3) });
+  bgShade(v.cx, v.cy, 0.12 + 0.18 * dark, 0.3);
+  c.globalCompositeOperation = 'lighter'; c.strokeStyle = c.fillStyle = '#fff'; c.lineCap = 'round'; GA = 1;
+  const fade = clamp(1 - e / 1.9, 0, 1);
+  for (const p of G.boom.shards) {
+    const x = p.mx + p.vx * e, y = p.my + p.vy * e + 420 * e * e, r = p.vr * e;
+    if (p.ring) { ring(x, y, 7, fade, v.lw); continue; }
+    const cs = Math.cos(r), sn = Math.sin(r), hx = p.hx * cs - p.hy * sn, hy = p.hx * sn + p.hy * cs;
+    gline(x - hx, y - hy, x + hx, y + hy, fade, v.lw);
+  }
+  for (const p of G.boom.sparks) {
+    const q = e / p.l;
+    if (q < 1) dot(v.lx + Math.cos(p.a) * p.v * outc(q) * 0.6, v.ly + Math.sin(p.a) * p.v * outc(q) * 0.6 + 160 * e * e, 1.8, (1 - q) * 0.9);
+  }
+  for (const [d, k] of [[0, 1], [0.09, 0.7], [0.2, 0.45]]) {
+    const q = clamp((e - d) / 0.9, 0, 1);
+    if (q > 0 && q < 1) ring(v.lx, v.ly, outc(q) * Math.hypot(W, H) * 0.6, (1 - q) ** 2 * k, 3);
+  }
+  halo(v.lx, v.ly, sm * (0.25 + e), clamp(1 - e / 0.7, 0, 1));
+  c.globalCompositeOperation = 'source-over';
+  if (e < 0.3) { c.globalAlpha = (1 - e / 0.3) * 0.75; c.fillStyle = '#fff'; c.fillRect(-20, -20, W + 40, H + 40); }
+  c.restore();
+  if (e > 0.18) {                                         // the word
+    const q = clamp((e - 0.18) / 0.35, 0, 1), sz = Math.round(clamp(Math.min(W, H) * 0.2, 64, 150) * (1 + 0.5 * (1 - outc(q)))), j = 7 * Math.exp(-(e - 0.18) * 3);
+    c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillStyle = '#fff'; c.shadowColor = '#fff'; c.shadowBlur = 30; c.globalAlpha = q;
+    c.font = `700 ${sz}px "Noto Sans KR", sans-serif`;
+    c.fillText('폭파', v.cx + (Math.random() - 0.5) * j, v.cy + (Math.random() - 0.5) * j);
+    c.shadowBlur = 0; c.globalAlpha = 1;
+  }
+  if (e > 2.6) finish();
+}
 let lastNow = 0;
 function frame(now) {
   requestAnimationFrame(frame);
@@ -1654,9 +1742,10 @@ function frame(now) {
   c.globalCompositeOperation = 'source-over'; c.globalAlpha = 1;
   if (state === 'lobby' || !G) renderLobby();
   else if (state === 'result') {
-    drawBg(G.song.theme, gameCol(G.pt), { t: bgT, B: bgT / G.ch.spb, spb: G.ch.spb });
-    bgShade(W / 2, H / 2, 0.18, 0);
-  } else {
+    drawBg(G.song.theme, G.boom ? mixC(gameCol(G.pt), BOOM_SKY, 0.65) : gameCol(G.pt), { t: bgT, B: bgT / G.ch.spb, spb: G.ch.spb });
+    bgShade(W / 2, H / 2, G.boom ? 0.3 : 0.18, 0);
+  } else if (state === 'boom') renderBoom(now);
+  else {
     let t = G.pt;
     if (state === 'play') { syncClock(); t = songTimeAt(now); update(t); if (state !== 'play') return; G.pt = t; }
     renderGame(t);
